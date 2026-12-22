@@ -9,6 +9,7 @@ import (
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 
+	"github.com/soroworks/soroprobe/internal/abi"
 	"github.com/soroworks/soroprobe/internal/health"
 	"github.com/soroworks/soroprobe/internal/stellar"
 )
@@ -472,6 +473,11 @@ func validateBatch(req BatchRequest) error {
 		default:
 			return fmt.Errorf("%w: check %q: unknown data_durability %q (want persistent or temporary)",
 				ErrInvalidBatch, checkName(c), c.DataDurability)
+		}
+		if c.Standard != "" {
+			if _, err := abi.LookupStandard(c.Standard); err != nil {
+				return fmt.Errorf("%w: check %q: %w", ErrInvalidBatch, checkName(c), err)
+			}
 		}
 	}
 	return nil
