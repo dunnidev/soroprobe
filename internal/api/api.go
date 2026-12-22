@@ -136,10 +136,14 @@ func New(opts Options) *Server {
 	r.Use(middleware.Timeout(opts.Timeout))
 	r.Use(nosniff)
 	r.Use(s.logRequests)
-	r.Use(s.rateLimit)
+	// CORS must wrap the rate limiter, not the other way around: a 429
+	// response still needs Access-Control-Allow-Origin, or a browser script
+	// sees an opaque network error instead of the rate-limit status it
+	// could otherwise act on.
 	if len(opts.CORSOrigins) > 0 {
 		r.Use(cors(opts.CORSOrigins))
 	}
+	r.Use(s.rateLimit)
 
 	// /healthz stays outside the authenticated /v1 subtree on purpose: a
 	// liveness probe should not need a credential to prove the process is up.
@@ -303,8 +307,16 @@ func (s *Server) rateLimit(next http.Handler) http.Handler {
 
 func (s *Server) clientAddress(r *http.Request) string {
 	if s.trustForwardedFor {
-		if forwarded := strings.TrimSpace(strings.SplitN(r.Header.Get("X-Forwarded-For"), ",", 2)[0]); net.ParseIP(forwarded) != nil {
-			return forwarded
+		// The right-most entry is the one added by our own trusted proxy;
+		// anything to its left was supplied by the client and can be set
+		// to whatever an attacker likes, so trusting the left-most entry
+		// lets a client pick its own rate-limit bucket.
+		if raw := r.Header.Get("X-Forwarded-For"); raw != "" {
+			parts := strings.Split(raw, ",")
+			forwarded := strings.TrimSpace(parts[len(parts)-1])
+			if net.ParseIP(forwarded) != nil {
+				return forwarded
+			}
 		}
 	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {

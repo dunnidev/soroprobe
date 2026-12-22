@@ -71,24 +71,29 @@ func (p *Prober) CheckBatch(ctx context.Context, req BatchRequest) (*BatchResult
 	if err := validateBatch(req); err != nil {
 		return nil, err
 	}
+	names, err := computeCheckNames(req)
+	if err != nil {
+		return nil, err
+	}
 	if req.Concurrency < 0 {
 		return nil, fmt.Errorf("%w: concurrency must not be negative", ErrInvalidBatch)
 	}
 	if req.Concurrency > 1 {
-		return p.checkBatchConcurrent(ctx, req)
+		return p.checkBatchConcurrent(ctx, req, names)
 	}
 	for _, check := range req.Checks {
 		if check.Timeout != "" {
-			return p.checkBatchConcurrent(ctx, req)
+			return p.checkBatchConcurrent(ctx, req, names)
 		}
 	}
-	return p.checkBatchPrefetched(ctx, req)
+	return p.checkBatchPrefetched(ctx, req, names)
 }
 
 // checkBatchConcurrent runs up to req.Concurrency checks at once, each under
 // its own Timeout. A check that outlives its Timeout is reported as one that
-// could not be run.
-func (p *Prober) checkBatchConcurrent(ctx context.Context, req BatchRequest) (*BatchResult, error) {
+// could not be run. names holds the name each check is reported under, one
+// per req.Checks in order, as computed by computeCheckNames.
+func (p *Prober) checkBatchConcurrent(ctx context.Context, req BatchRequest, names []string) (*BatchResult, error) {
 	concurrency := req.Concurrency
 	if concurrency == 0 {
 		concurrency = 1
@@ -123,7 +128,7 @@ func (p *Prober) checkBatchConcurrent(ctx context.Context, req BatchRequest) (*B
 					result, err := runBounded(checkCtx, p, c.CheckRequest)
 					cancel()
 
-					item := BatchItem{Name: checkName(c), ContractID: c.ContractID, Result: result}
+					item := BatchItem{Name: names[i], ContractID: c.ContractID, Result: result}
 					if err != nil {
 						if ctx.Err() != nil {
 							return
@@ -172,7 +177,7 @@ type batchLedgerEntries struct {
 	errors  map[string]error
 }
 
-func (p *Prober) checkBatchPrefetched(ctx context.Context, req BatchRequest) (*BatchResult, error) {
+func (p *Prober) checkBatchPrefetched(ctx context.Context, req BatchRequest, names []string) (*BatchResult, error) {
 	states := make([]batchCheckState, len(req.Checks))
 	initialKeys := make([]string, 0)
 	seen := make(map[string]struct{})
@@ -283,7 +288,7 @@ func (p *Prober) checkBatchPrefetched(ctx context.Context, req BatchRequest) (*B
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		item := BatchItem{Name: checkName(check), ContractID: check.ContractID}
+		item := BatchItem{Name: names[i], ContractID: check.ContractID}
 		if states[i].err != nil {
 			item.Error = states[i].err.Error()
 			out.Errored = true
@@ -437,6 +442,9 @@ func runBounded(ctx context.Context, p *Prober, req CheckRequest) (*CheckResult,
 	}
 }
 
+// checkName renders a check's name for a diagnostic message. It is not the
+// name a batch result reports for an unnamed check — see computeCheckNames —
+// since an error here is usually raised before names have been disambiguated.
 func checkName(c NamedCheck) string {
 	if c.Name != "" {
 		return c.Name
@@ -452,7 +460,6 @@ func validateBatch(req BatchRequest) error {
 		return fmt.Errorf("%w: %d checks exceeds the limit of %d", ErrInvalidBatch, len(req.Checks), MaxBatchChecks)
 	}
 
-	seen := make(map[string]int, len(req.Checks))
 	for i, c := range req.Checks {
 		if c.ContractID == "" {
 			return fmt.Errorf("%w: check %d has no contract_id", ErrInvalidBatch, i)
@@ -466,12 +473,72 @@ func validateBatch(req BatchRequest) error {
 			return fmt.Errorf("%w: check %q: unknown data_durability %q (want persistent or temporary)",
 				ErrInvalidBatch, checkName(c), c.DataDurability)
 		}
-		name := checkName(c)
+	}
+	return nil
+}
+
+// computeCheckNames assigns the name each check is reported under, one per
+// req.Checks in order.
+//
+// An explicit Name is used as given, and two checks explicitly given the
+// same name is an error: that is a caller mistake, not something to paper
+// over. A check with no Name defaults to its contract ID, plus ".<Function>"
+// when Function is set, which already disambiguates two different functions
+// checked on the same contract. Only when that generated name still
+// collides — the same contract and function (or both with no function)
+// checked twice — is it suffixed with "#<n>", the nth check sharing that
+// name, so a batch that names nothing never fails just for repeating a
+// contract.
+func computeCheckNames(req BatchRequest) ([]string, error) {
+	names := make([]string, len(req.Checks))
+	seen := make(map[string]int, len(req.Checks))
+
+	for i, c := range req.Checks {
+		if c.Name == "" {
+			continue
+		}
+		if prev, dup := seen[c.Name]; dup {
+			return nil, fmt.Errorf("%w: checks %d and %d are both named %q; names must be unique",
+				ErrInvalidBatch, prev, i, c.Name)
+		}
+		seen[c.Name] = i
+		names[i] = c.Name
+	}
+
+	baseCount := make(map[string]int, len(req.Checks))
+	for _, c := range req.Checks {
+		if c.Name != "" {
+			continue
+		}
+		baseCount[generatedCheckBaseName(c)]++
+	}
+
+	baseOrdinal := make(map[string]int, len(req.Checks))
+	for i, c := range req.Checks {
+		if c.Name != "" {
+			continue
+		}
+		base := generatedCheckBaseName(c)
+		name := base
+		if baseCount[base] > 1 {
+			baseOrdinal[base]++
+			name = fmt.Sprintf("%s#%d", base, baseOrdinal[base])
+		}
 		if prev, dup := seen[name]; dup {
-			return fmt.Errorf("%w: checks %d and %d are both named %q; names must be unique",
+			return nil, fmt.Errorf("%w: checks %d and %d are both named %q; names must be unique",
 				ErrInvalidBatch, prev, i, name)
 		}
 		seen[name] = i
+		names[i] = name
 	}
-	return nil
+	return names, nil
+}
+
+// generatedCheckBaseName is the name an unnamed check would get before any
+// "#<n>" disambiguation.
+func generatedCheckBaseName(c NamedCheck) string {
+	if c.Function == "" {
+		return c.ContractID
+	}
+	return c.ContractID + "." + c.Function
 }
